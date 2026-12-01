@@ -59,15 +59,15 @@ psql -w -d openpgx -U etl_writer -h 10.0.201.134 -c 'SELECT current_user, inet_c
 
 ## 1. 每次換版先設定 shell
 
-每開一個新的 shell 都要重新執行一次。先設定 `REL`：照換版總指引（`docs/release-runbook.md`）操作時，它已經從 `release-config.json` 取得；rebuild 等其他用途就手動設定，例如 `export REL=r2026-08-22`。第一行在 `REL` 沒有設定時直接停下來，避免沿用舊值：
+每開一個新的 shell 都要重新執行一次。先設定 `REL`：照換版總指引（`docs/release-runbook.md`）操作時，它已經從 `release-config.json` 取得；rebuild 等其他用途就手動設定，例如 `export REL=r2026-08-22`。`REL` 沒有設定時，第一行報錯，用 `&&` 串起來的後面幾行都不會執行，避免設出 `SNAP=…/gwas_catalog/`、`SCHEMA=gwas_` 這種空值：
 
 ```bash
-: "${REL:?REL 沒有設定：export REL=r<release date>}"
-export REPO=/srv/openpgx/repo
-export SNAP=/srv/openpgx/raw/gwas_catalog/$REL
-export SCHEMA=gwas_${REL//-/_}            # gwas_r2026_08_22
-export PY=/srv/openpgx/venv/bin/python
-export PGHOST=10.0.201.134 PGPORT=5432 PGDATABASE=openpgx PGUSER=etl_writer PGSSLMODE=require
+: "${REL:?REL 沒有設定：export REL=r<release date>}" &&
+export REPO=/srv/openpgx/repo &&
+export SNAP=/srv/openpgx/raw/gwas_catalog/$REL &&
+export SCHEMA=gwas_${REL//-/_} &&         # gwas_r2026_08_22
+export PY=/srv/openpgx/venv/bin/python &&
+export PGHOST=10.0.201.134 PGPORT=5432 PGDATABASE=openpgx PGUSER=etl_writer PGSSLMODE=require &&
 cd "$REPO"
 ```
 
@@ -124,10 +124,10 @@ associations 全量資料要跑很久。SSH 斷線會中斷 load（會自動 rol
 tmux new -s etl            # 斷線後用 tmux attach -t etl 接回
 ```
 
-**進入 tmux 之後，先重新執行第 1 節。** tmux 是一個新的 shell，tmux 外面 `export` 的變數不一定會帶進來。下面第一行會在變數沒設定時直接停下來：
+**進入 tmux 之後，先重新執行第 1 節。** tmux 是一個新的 shell，tmux 外面 `export` 的變數不一定會帶進來。下面第一行在變數沒設定時報錯，用 `&&` 串起來的 load 不會執行：
 
 ```bash
-: "${PY:?PY 沒有設定：先在這個 shell（包括 tmux 裡）執行第 1 節}" "${SNAP:?SNAP 沒有設定：先執行第 1 節}"
+: "${PY:?PY 沒有設定：先在這個 shell（包括 tmux 裡）執行第 1 節}" "${SNAP:?SNAP 沒有設定：先執行第 1 節}" &&
 time "$PY" tools/gwas_release_loader.py load \
   --snapshot-dir "$SNAP" \
   --curation-contract raw/gwas_catalog/contracts/gwas_curation_contract.json \
