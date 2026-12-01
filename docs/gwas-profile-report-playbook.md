@@ -241,6 +241,17 @@ zip(mapped_trait.split(","), mapped_trait_uri.split(","))
   --output /srv/openpgx/reports/gwas-profile-report-$REL.xlsx
 ```
 
+profiler 不會覆寫既有的輸出目錄：目錄已經存在時（例如重跑這一步）會以 `Output directory already exists` 停下來。**不要刪除既有的輸出**，先確認它完整：
+
+```bash
+OUT=/srv/openpgx/profiles/$REL-exact
+jq -r .snapshot_id "$OUT/_SUCCESS"                    # 應該等於 $REL
+(cd "$OUT" && sha256sum -c profile-manifest.sha256)   # 應該印 profile-manifest.json: OK
+```
+
+- 兩項都符合：沿用，跳過 profiler，直接執行 `gwas_profile_report.py`。它會再驗證 `_SUCCESS` 和輸出檔的 sha256，不一致時停下來。
+- 任何一項不符合，或報表工具停下來：把 `--output-dir` 和 `--profile-dir` 換成新的目錄名稱（例如 `$REL-exact-2`）重新執行。既有的目錄留著，在換版 issue 記下原因。
+
 用 Review Queue 比對上一版的報表（只看 `load_to_curated` 的檔案；`PREV` 是上一份報表的 Release）：
 
 ```bash

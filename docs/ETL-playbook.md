@@ -238,10 +238,10 @@ psql -v ON_ERROR_STOP=1 -c "SELECT a.association_id, a.study_accession, a.diseas
 
 ## 5. Promote
 
-`--approved-by` 填審查者的名字，會永久記在 `meta.release`：
+`--approved-by` 是審查者的名字，會永久記在 `meta.release`。先 `export APPROVER='審查者的名字'`（填真正的名字）；沒有設定時 promote 不會執行，`exit=1`：
 
 ```bash
-"$PY" tools/gwas_release_loader.py promote --release "$REL" --approved-by "<審查者的名字>"
+"$PY" tools/gwas_release_loader.py promote --release "$REL" --approved-by "${APPROVER:?先 export APPROVER='審查者的名字'}"
 echo "exit=$?"
 ```
 

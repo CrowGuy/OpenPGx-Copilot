@@ -33,7 +33,7 @@ GWAS Catalog 大約每兩週發布一次，所以大約每兩週執行一次第 
 - 產生 Profile 報表需要 `openpyxl`，指令需要 `jq` 與 `tmux`：
 
   ```bash
-  /srv/openpgx/venv/bin/pip install openpyxl
+  /srv/openpgx/venv/bin/pip install openpyxl==3.1.5   # 和 CI 相同版本
   sudo apt-get install -y jq tmux
   mkdir -p /srv/openpgx/profiles /srv/openpgx/reports
   ```
@@ -108,8 +108,9 @@ echo "$REL"
 成功後：
 
 ```bash
-export SNAP=/srv/openpgx/raw/gwas_catalog/$REL
-echo "export SNAP=$SNAP" >> "$GWAS_RUN_DIR/env.sh"
+: "${REL:?REL 沒有設定：先照第 1 節 source env.sh}" &&
+export SNAP=/srv/openpgx/raw/gwas_catalog/$REL &&
+echo "export SNAP=$SNAP" >> "$GWAS_RUN_DIR/env.sh"   # REL 沒有設定時不寫入 env.sh
 jq -r '.files[] | "\(.role)\t\(.metrics.data_row_count // .data_row_count)"' "$SNAP/manifest.json"   # 筆數貼到 issue
 jq '.warnings' "$SNAP/validation-report.json"   # 貼到 issue
 ```
@@ -123,6 +124,12 @@ warning 有孤兒 study 或 `published_studies appears stale` 時照常繼續：
 ---
 
 ## 4. Profile 比對
+
+開始前確認 `openpyxl` 已經安裝（沒有的話照第 0 節安裝）：
+
+```bash
+"$PY" -c 'import openpyxl; print(openpyxl.__version__)'   # 應該印 3.1.5
+```
 
 照 **profile 第八節**：產生報表，用 Review Queue 和上一版比對。
 
