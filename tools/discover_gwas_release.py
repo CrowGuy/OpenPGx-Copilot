@@ -6,6 +6,11 @@ Standard-library only. Python 3.10+.
 This program performs metadata discovery only. It does not download or publish
 the dataset. Its candidate config is designed for gwas_raw_snapshot.py.
 
+The release date and Ensembl version come from the REST API /v2/metadata. The
+files come from the newest dated FTP release directory (releases/YYYY/MM/DD/),
+never from latest/, and are paired with the metadata only when the directory
+date is 0..MAX_DISTRIBUTION_LAG_DAYS days after the metadata release date.
+
 Normal statuses:
   candidate_ready  exit 0, candidate config may be written
   no_new_release   exit 0, no candidate config is written
@@ -22,7 +27,6 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import datetime as dt
-import email.message
 import hashlib
 import json
 import os
@@ -36,12 +40,14 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TypeVar
+
+T = TypeVar("T")
 
 
 TOOL_NAME = "discover-gwas-release"
-TOOL_VERSION = "1.0.0"
-REPORT_SCHEMA_VERSION = "1.0.0"
+TOOL_VERSION = "2.0.0"
+REPORT_SCHEMA_VERSION = "2.0.0"
 USER_AGENT = f"{TOOL_NAME}/{TOOL_VERSION}"
 RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 CAPTURED_HEADERS = (
@@ -55,6 +61,9 @@ CAPTURED_HEADERS = (
 SAFE_SNAPSHOT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SAFE_FORMAT_GROUP = re.compile(r"^v?(?P<version>[0-9]+(?:\.[0-9]+)*)$")
 SAFE_ENSEMBL = re.compile(r"^e?(?P<version>[0-9]+)$", re.IGNORECASE)
+# Observed gap between /v2/metadata data_release_date and the FTP directory date: 2 days.
+MAX_DISTRIBUTION_LAG_DAYS = 7
+MAX_TEXT_BYTES = 1024 * 1024
 
 
 class DiscoveryError(RuntimeError):
@@ -82,9 +91,7 @@ class ArchiveContract:
 @dataclasses.dataclass(frozen=True)
 class EndpointContract:
     role: str
-    url: str
-    filename_pattern_text: str
-    filename_pattern: re.Pattern[str]
+    filename: str
     format_version: str | None
     expected_ensembl: str | None
     load_policy: str
@@ -102,7 +109,8 @@ class DiscoveryContract:
     output_root: str
     pipeline_version: str
     snapshot_id_template: str
-    distribution_release_date: str | None
+    release_metadata_url: str
+    releases_base_url: str
     allowed_hosts: tuple[str, ...]
     allow_http: bool
     request_timeout_seconds: float
@@ -120,13 +128,16 @@ class HeadMetadata:
     http_method: str
     http_status: int
     headers: dict[str, str]
-    content_disposition: str
     filename: str
     content_length: int | None
-    release_date: str | None
-    format_version: str | None
-    ensembl_version: str | None
-    pattern_matched: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class ReleaseInfo:
+    data_release_date: str
+    ensembl_version: str
+    distribution_release_date: str
+    release_dir_url: str
 
 
 def utc_now() -> str:
@@ -217,7 +228,8 @@ def load_contract(path: Path) -> DiscoveryContract:
         "output_root",
         "pipeline_version",
         "snapshot_id_template",
-        "distribution_release_date",
+        "release_metadata_url",
+        "releases_base_url",
         "allowed_hosts",
         "allow_http",
         "request_timeout_seconds",
@@ -242,6 +254,18 @@ def load_contract(path: Path) -> DiscoveryContract:
     allowed_hosts = tuple(
         require_nonempty_string(host, "allowed_hosts[]").lower() for host in hosts_raw
     )
+    release_metadata_url = validate_url(
+        require_nonempty_string(raw.get("release_metadata_url"), "release_metadata_url"),
+        "release_metadata_url",
+        allow_http,
+    )
+    releases_base_url = validate_url(
+        require_nonempty_string(raw.get("releases_base_url"), "releases_base_url"),
+        "releases_base_url",
+        allow_http,
+    )
+    if not releases_base_url.endswith("/"):
+        raise ConfigurationError("releases_base_url must end with /")
 
     request_timeout = raw.get("request_timeout_seconds", 30)
     retry_base = raw.get("retry_base_seconds", 2)
@@ -261,8 +285,7 @@ def load_contract(path: Path) -> DiscoveryContract:
         item = require_object(item_value, prefix)
         allowed_endpoint_fields = {
             "role",
-            "url",
-            "filename_pattern",
+            "filename",
             "format_version",
             "expected_ensembl",
             "load_policy",
@@ -282,22 +305,10 @@ def load_contract(path: Path) -> DiscoveryContract:
             raise ConfigurationError(f"Duplicate endpoint role: {role}")
         roles.add(role)
 
-        url = validate_url(
-            require_nonempty_string(item.get("url"), f"{prefix}.url"),
-            f"{prefix}.url",
-            allow_http,
+        filename = validate_basename(
+            require_nonempty_string(item.get("filename"), f"{prefix}.filename"),
+            f"{prefix}.filename",
         )
-        pattern_text = require_nonempty_string(
-            item.get("filename_pattern"), f"{prefix}.filename_pattern"
-        )
-        try:
-            pattern = re.compile(pattern_text)
-        except re.error as exc:
-            raise ConfigurationError(f"Invalid {prefix}.filename_pattern: {exc}") from exc
-        if "release_date" not in pattern.groupindex:
-            raise ConfigurationError(
-                f"{prefix}.filename_pattern must define named group (?P<release_date>...)"
-            )
 
         format_version = optional_string(item.get("format_version"), f"{prefix}.format_version")
         if format_version is not None:
@@ -365,9 +376,7 @@ def load_contract(path: Path) -> DiscoveryContract:
         endpoints.append(
             EndpointContract(
                 role=role,
-                url=url,
-                filename_pattern_text=pattern_text,
-                filename_pattern=pattern,
+                filename=filename,
                 format_version=format_version,
                 expected_ensembl=expected_ensembl,
                 load_policy=load_policy,
@@ -398,12 +407,6 @@ def load_contract(path: Path) -> DiscoveryContract:
             f"Unknown raw_snapshot_options: {sorted(unknown_options)}"
         )
 
-    distribution_date = optional_string(
-        raw.get("distribution_release_date"), "distribution_release_date"
-    )
-    if distribution_date is not None:
-        distribution_date = parse_iso_date(distribution_date, "distribution_release_date")
-
     output_root_path = Path(require_nonempty_string(raw.get("output_root"), "output_root"))
     if not output_root_path.is_absolute():
         output_root_path = path.parent / output_root_path
@@ -421,7 +424,8 @@ def load_contract(path: Path) -> DiscoveryContract:
             raw.get("pipeline_version", TOOL_VERSION), "pipeline_version"
         ),
         snapshot_id_template=snapshot_template,
-        distribution_release_date=distribution_date,
+        release_metadata_url=release_metadata_url,
+        releases_base_url=releases_base_url,
         allowed_hosts=allowed_hosts,
         allow_http=allow_http,
         request_timeout_seconds=float(request_timeout),
@@ -444,18 +448,6 @@ def captured_headers(headers: Mapping[str, str]) -> dict[str, str]:
         if value is not None:
             result[name.lower()] = value
     return result
-
-
-def content_disposition_filename(value: str) -> str | None:
-    message = email.message.Message()
-    message["Content-Disposition"] = value
-    filename = message.get_filename()
-    if filename is None:
-        return None
-    filename = filename.strip()
-    if not filename or Path(filename).name != filename or "\x00" in filename:
-        return None
-    return filename
 
 
 def total_content_length(headers: Mapping[str, str], status: int) -> int | None:
@@ -506,8 +498,18 @@ def open_metadata_request(url: str, timeout: float) -> tuple[Any, str]:
     return urllib.request.urlopen(range_request, timeout=timeout), "GET_RANGE"
 
 
-def discover_endpoint_once(endpoint: EndpointContract, timeout: float) -> HeadMetadata:
-    response, method = open_metadata_request(endpoint.url, timeout)
+def check_effective_host(contract: DiscoveryContract, label: str, effective_url: str) -> None:
+    effective_host = (urllib.parse.urlparse(effective_url).hostname or "").lower()
+    if effective_host not in contract.allowed_hosts:
+        raise HttpDiscoveryError(
+            f"{label}: redirect host {effective_host!r} is not in allowed_hosts"
+        )
+
+
+def discover_endpoint_once(
+    contract: DiscoveryContract, endpoint: EndpointContract, url: str
+) -> HeadMetadata:
+    response, method = open_metadata_request(url, contract.request_timeout_seconds)
     try:
         status = int(getattr(response, "status", response.getcode()))
         if status < 200 or status >= 300:
@@ -515,76 +517,95 @@ def discover_endpoint_once(endpoint: EndpointContract, timeout: float) -> HeadMe
                 f"{endpoint.role}: unexpected HTTP status {status}"
             )
         effective_url = response.geturl()
-        disposition = response.headers.get("Content-Disposition")
-        if disposition is None:
-            raise HttpDiscoveryError(
-                f"{endpoint.role}: response has no Content-Disposition header"
-            )
-        filename = content_disposition_filename(disposition)
-        if filename is None:
-            raise HttpDiscoveryError(
-                f"{endpoint.role}: invalid Content-Disposition filename: {disposition!r}"
-            )
-
-        match = endpoint.filename_pattern.fullmatch(filename)
-        release_date: str | None = None
-        format_version: str | None = None
-        ensembl_version: str | None = None
-        if match:
-            groups = match.groupdict()
-            release_raw = groups.get("release_date")
-            if release_raw:
-                with contextlib.suppress(ConfigurationError):
-                    release_date = parse_iso_date(
-                        release_raw, f"{endpoint.role}.release_date"
-                    )
-            format_raw = groups.get("format")
-            if format_raw:
-                with contextlib.suppress(ConfigurationError):
-                    format_version = normalize_format(
-                        format_raw, f"{endpoint.role}.format"
-                    )
-            ensembl_raw = groups.get("ensembl")
-            if ensembl_raw:
-                with contextlib.suppress(ConfigurationError):
-                    ensembl_version = normalize_ensembl(
-                        ensembl_raw, f"{endpoint.role}.ensembl"
-                    )
-
+        check_effective_host(contract, endpoint.role, effective_url)
         return HeadMetadata(
-            requested_url=endpoint.url,
+            requested_url=url,
             effective_url=effective_url,
             http_method=method,
             http_status=status,
             headers=captured_headers(response.headers),
-            content_disposition=disposition,
-            filename=filename,
+            filename=endpoint.filename,
             content_length=total_content_length(response.headers, status),
-            release_date=release_date,
-            format_version=format_version,
-            ensembl_version=ensembl_version,
-            pattern_matched=match is not None,
         )
     finally:
         response.close()
 
 
-def discover_endpoint(contract: DiscoveryContract, endpoint: EndpointContract) -> HeadMetadata:
+def fetch_text_once(contract: DiscoveryContract, label: str, url: str) -> str:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    )
+    with urllib.request.urlopen(request, timeout=contract.request_timeout_seconds) as response:
+        check_effective_host(contract, label, response.geturl())
+        body = response.read(MAX_TEXT_BYTES + 1)
+    if len(body) > MAX_TEXT_BYTES:
+        raise HttpDiscoveryError(f"{label}: response exceeds {MAX_TEXT_BYTES} bytes")
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HttpDiscoveryError(f"{label}: response is not UTF-8") from exc
+
+
+def fetch_text(contract: DiscoveryContract, label: str, url: str) -> str:
+    return with_retries(contract, label, url, lambda: fetch_text_once(contract, label, url))
+
+
+def parse_index_dirs(html: str, width: int) -> list[str]:
+    """Return the all-digit subdirectory names of an FTP HTTP index page, e.g. 2026/."""
+    return sorted(set(re.findall(rf'href="([0-9]{{{width}}})/"', html)))
+
+
+def discover_release(contract: DiscoveryContract) -> ReleaseInfo:
+    label = "release metadata"
+    try:
+        metadata = json.loads(fetch_text(contract, label, contract.release_metadata_url))
+    except json.JSONDecodeError as exc:
+        raise HttpDiscoveryError(f"{label}: invalid JSON: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise HttpDiscoveryError(f"{label}: response must be a JSON object")
+    release_raw = metadata.get("data_release_date")
+    ensembl_raw = metadata.get("ensembl_version")
+    if not isinstance(release_raw, str):
+        raise HttpDiscoveryError(f"{label}: data_release_date is missing")
+    if isinstance(ensembl_raw, int) and not isinstance(ensembl_raw, bool):
+        ensembl_raw = str(ensembl_raw)
+    if not isinstance(ensembl_raw, str):
+        raise HttpDiscoveryError(f"{label}: ensembl_version is missing")
+    release_date = parse_iso_date(release_raw, f"{label}.data_release_date")
+
+    url = contract.releases_base_url
+    parts: list[str] = []
+    for unit, width in (("year", 4), ("month", 2), ("day", 2)):
+        names = parse_index_dirs(fetch_text(contract, f"release {unit} index", url), width)
+        if not names:
+            raise HttpDiscoveryError(f"No release {unit} directory under {url}")
+        parts.append(names[-1])
+        url = f"{url}{names[-1]}/"
+    return ReleaseInfo(
+        data_release_date=release_date,
+        ensembl_version=ensembl_raw.strip(),
+        distribution_release_date=parse_iso_date("-".join(parts), "release directory date"),
+        release_dir_url=url,
+    )
+
+
+def discover_endpoint(
+    contract: DiscoveryContract, release: ReleaseInfo, endpoint: EndpointContract
+) -> HeadMetadata:
+    url = release.release_dir_url + endpoint.filename
+    return with_retries(
+        contract, endpoint.role, url, lambda: discover_endpoint_once(contract, endpoint, url)
+    )
+
+
+def with_retries(
+    contract: DiscoveryContract, label: str, url: str, operation: Callable[[], T]
+) -> T:
     last_error: BaseException | None = None
     for attempt in range(1, contract.max_attempts + 1):
-        log(f"Inspecting {endpoint.role}: attempt {attempt}/{contract.max_attempts}")
+        log(f"Inspecting {label}: attempt {attempt}/{contract.max_attempts}")
         try:
-            metadata = discover_endpoint_once(
-                endpoint, contract.request_timeout_seconds
-            )
-            effective_host = (
-                urllib.parse.urlparse(metadata.effective_url).hostname or ""
-            ).lower()
-            if effective_host not in contract.allowed_hosts:
-                raise HttpDiscoveryError(
-                    f"{endpoint.role}: redirect host {effective_host!r} is not in allowed_hosts"
-                )
-            return metadata
+            return operation()
         except urllib.error.HTTPError as exc:
             last_error = exc
             retryable = exc.code in RETRYABLE_HTTP_CODES
@@ -604,9 +625,7 @@ def discover_endpoint(contract: DiscoveryContract, endpoint: EndpointContract) -
         log(f"Metadata request failed temporarily; retrying in {delay:.1f}s: {last_error}")
         time.sleep(delay)
 
-    raise HttpDiscoveryError(
-        f"Failed to inspect {endpoint.role} at {endpoint.url}: {last_error}"
-    ) from last_error
+    raise HttpDiscoveryError(f"Failed to inspect {label} at {url}: {last_error}") from last_error
 
 
 def file_sha256(path: Path) -> str:
@@ -666,11 +685,31 @@ def current_etag(item: Mapping[str, Any]) -> str | None:
 
 def evaluate(
     contract: DiscoveryContract,
+    release: ReleaseInfo,
     discovered: Mapping[str, HeadMetadata],
     current_manifest: Mapping[str, Any] | None,
+    accepted_unlabeled_ensembl: str | None = None,
 ) -> tuple[str, list[str], list[str], str | None]:
     reasons: list[str] = []
     warnings: list[str] = []
+    discovered_release = release.data_release_date
+
+    lag_days = (
+        dt.date.fromisoformat(release.distribution_release_date)
+        - dt.date.fromisoformat(discovered_release)
+    ).days
+    if lag_days < 0:
+        warnings.append(
+            f"Metadata release {discovered_release} is newer than the latest FTP release "
+            f"directory {release.distribution_release_date}; its files are not on FTP yet"
+        )
+        return "no_new_release", reasons, warnings, discovered_release
+    if lag_days > MAX_DISTRIBUTION_LAG_DAYS:
+        reasons.append(
+            f"FTP release directory {release.distribution_release_date} is {lag_days} days after "
+            f"metadata release {discovered_release} (max {MAX_DISTRIBUTION_LAG_DAYS}); "
+            "cannot tell that they are the same release"
+        )
 
     endpoint_by_role = {endpoint.role: endpoint for endpoint in contract.endpoints}
     required_roles = {endpoint.role for endpoint in contract.endpoints if endpoint.required}
@@ -678,56 +717,44 @@ def evaluate(
     if missing_roles:
         reasons.append(f"Missing required endpoint results: {sorted(missing_roles)}")
 
+    if accepted_unlabeled_ensembl is not None and accepted_unlabeled_ensembl != discovered_release:
+        reasons.append(
+            f"--accept-unlabeled-ensembl {accepted_unlabeled_ensembl} does not match "
+            f"discovered release {discovered_release}"
+        )
+    ensembl_version: str | None = None
+    with contextlib.suppress(ConfigurationError):
+        ensembl_version = normalize_ensembl(release.ensembl_version, "ensembl_version")
+
     for role, metadata in discovered.items():
         endpoint = endpoint_by_role[role]
-        if not metadata.pattern_matched:
-            reasons.append(
-                f"{role}: filename does not match approved pattern: {metadata.filename!r}"
-            )
-            continue
-        if metadata.release_date is None:
-            reasons.append(f"{role}: release_date could not be parsed")
         if metadata.content_length is None:
             warnings.append(f"{role}: Content-Length is unavailable")
         elif metadata.content_length <= 0:
             reasons.append(f"{role}: invalid Content-Length={metadata.content_length}")
-        if endpoint.format_version is not None:
-            if metadata.format_version is None:
-                reasons.append(
-                    f"{role}: approved format is {endpoint.format_version}, but filename pattern "
-                    "did not expose a format group"
+        if endpoint.expected_ensembl is None:
+            continue
+        if ensembl_version is None:
+            # ponytail: no content-based Ensembl check; a human reviews each unlabeled release (#46).
+            unlabeled = f"{role}: Ensembl version is unlabeled upstream ({release.ensembl_version!r})"
+            if accepted_unlabeled_ensembl == discovered_release:
+                warnings.append(
+                    f"{unlabeled}; accepted for release {discovered_release} "
+                    "by --accept-unlabeled-ensembl"
                 )
-            elif metadata.format_version != endpoint.format_version:
+            else:
                 reasons.append(
-                    f"{role}: format changed from approved {endpoint.format_version} "
-                    f"to {metadata.format_version}"
+                    f"{unlabeled}; review per playbook §7.1, then rerun with "
+                    f"--accept-unlabeled-ensembl {discovered_release}"
                 )
-        if endpoint.expected_ensembl is not None:
-            if metadata.ensembl_version is None:
-                reasons.append(
-                    f"{role}: expected {endpoint.expected_ensembl}, but no Ensembl version was parsed"
-                )
-            elif metadata.ensembl_version != endpoint.expected_ensembl:
-                reasons.append(
-                    f"{role}: Ensembl release changed from approved "
-                    f"{endpoint.expected_ensembl} to {metadata.ensembl_version}"
-                )
-
-    release_dates = {
-        metadata.release_date
-        for role, metadata in discovered.items()
-        if role in required_roles and metadata.release_date is not None
-    }
-    discovered_release: str | None = None
-    if len(release_dates) == 1:
-        discovered_release = next(iter(release_dates))
-    elif len(release_dates) > 1:
-        reasons.append(f"Required endpoints have inconsistent release dates: {sorted(release_dates)}")
+        elif ensembl_version != endpoint.expected_ensembl:
+            reasons.append(
+                f"{role}: Ensembl release changed from approved "
+                f"{endpoint.expected_ensembl} to {ensembl_version}"
+            )
 
     if reasons:
         return "review_required", reasons, warnings, discovered_release
-    if discovered_release is None:
-        return "review_required", ["No release date discovered"], warnings, None
 
     if current_manifest is None:
         return "candidate_ready", reasons, warnings, discovered_release
@@ -789,9 +816,10 @@ def evaluate(
 
 def build_candidate_config(
     contract: DiscoveryContract,
+    release: ReleaseInfo,
     discovered: Mapping[str, HeadMetadata],
-    release_date: str,
 ) -> dict[str, Any]:
+    release_date = release.data_release_date
     snapshot_id = contract.snapshot_id_template.format(release_date=release_date)
     if not SAFE_SNAPSHOT_ID.fullmatch(snapshot_id) or snapshot_id in {".", ".."}:
         raise ConfigurationError(
@@ -804,7 +832,7 @@ def build_candidate_config(
         "provider": contract.provider,
         "output_root": contract.output_root,
         "declared_data_date": release_date,
-        "distribution_release_date": contract.distribution_release_date,
+        "distribution_release_date": release.distribution_release_date,
         "pipeline_version": contract.pipeline_version,
         **contract.raw_snapshot_options,
         "files": [],
@@ -819,8 +847,8 @@ def build_candidate_config(
             "filename": (
                 endpoint.archive.member if endpoint.archive is not None else metadata.filename
             ),
-            "source_url": endpoint.url,
-            "format_version": endpoint.format_version or metadata.format_version,
+            "source_url": metadata.requested_url,
+            "format_version": endpoint.format_version,
             "load_policy": endpoint.load_policy,
             "minimum_data_rows": endpoint.minimum_data_rows,
         }
@@ -889,6 +917,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="Optionally persist the discovery report in addition to stdout.",
     )
+    parser.add_argument(
+        "--accept-unlabeled-ensembl",
+        metavar="YYYY-MM-DD",
+        help=(
+            "After a playbook §7.1 review, accept an upstream Ensembl version of '-' for "
+            "this one release date only. Recorded as a warning in the report."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -899,14 +935,20 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if args.current_manifest is not None:
         current_manifest = load_json(args.current_manifest, "current manifest")
         current_manifest_sha256 = file_sha256(args.current_manifest)
+    accepted_unlabeled_ensembl: str | None = None
+    if args.accept_unlabeled_ensembl is not None:
+        accepted_unlabeled_ensembl = parse_iso_date(
+            args.accept_unlabeled_ensembl, "--accept-unlabeled-ensembl"
+        )
 
+    release = discover_release(contract)
     discovered: dict[str, HeadMetadata] = {}
     optional_failures: list[str] = []
     required_failures: list[str] = []
     workers = min(contract.max_concurrent_requests, len(contract.endpoints))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(discover_endpoint, contract, endpoint): endpoint
+            executor.submit(discover_endpoint, contract, release, endpoint): endpoint
             for endpoint in contract.endpoints
         }
         for future in concurrent.futures.as_completed(futures):
@@ -922,12 +964,12 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         raise HttpDiscoveryError("; ".join(sorted(required_failures)))
 
     status, reasons, warnings, release_date = evaluate(
-        contract, discovered, current_manifest
+        contract, release, discovered, current_manifest, accepted_unlabeled_ensembl
     )
     warnings.extend(optional_failures)
     candidate_config: dict[str, Any] | None = None
-    if status == "candidate_ready" and release_date is not None:
-        candidate_config = build_candidate_config(contract, discovered, release_date)
+    if status == "candidate_ready":
+        candidate_config = build_candidate_config(contract, release, discovered)
         if args.candidate_out is not None:
             write_new_or_identical(
                 args.candidate_out, canonical_json_bytes(candidate_config)
@@ -956,6 +998,8 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             }
         ),
         "discovered_release_date": release_date,
+        "release": dataclasses.asdict(release),
+        "accepted_unlabeled_ensembl": accepted_unlabeled_ensembl,
         "reasons": reasons,
         "warnings": warnings,
         "endpoints": {

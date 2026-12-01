@@ -25,15 +25,21 @@
 
 | 檔案 | 用途 | 是否人工維護 |
 | --- | --- | --- |
-| `gwas_dataset_contract.json` | 核准的 endpoint、filename pattern、format、header、欄位數與載入政策 | 是；變更須 review |
-| `discovery-report.json` | HEAD 探測、解析結果、決策原因及 contract checksum | 否；每次執行產生 |
+| `gwas_dataset_contract.json` | 核准的 release metadata URL、FTP release 目錄、各 role 檔名、format、Ensembl、header、欄位數與載入政策 | 是；變更須 review |
+| `discovery-report.json` | `/v2/metadata` 與 FTP 目錄探測、各檔 HEAD 結果、決策原因及 contract checksum | 否；每次執行產生 |
 | `release-config.json` | 某一 release 的候選下載與驗證設定 | discovery 產生，執行前人工確認 |
 | `manifest.json` | 已下載檔案的來源、metrics、checksum、validation 與 pipeline provenance | 否；snapshot 程式產生 |
 | `manifest.sha256` | 驗證 `manifest.json` 未被變更 | 否 |
 | `validation-report.json` | file-level 與 cross-file 驗證結果 | 否 |
 | `_SUCCESS` | snapshot 完整發布標記 | 否；最後才產生 |
 
-`gwas_dataset_contract.json` 不應包含每次變動的實際 release date、最終 filename、row count 或檔案 checksum。這些值由 discovery 或 snapshot 階段產生。
+`gwas_dataset_contract.json` 不應包含每次變動的實際 release date、row count 或檔案 checksum。這些值由 discovery 或 snapshot 階段產生。
+
+Discovery 的來源（#46 起）：
+
+- 檔案來自 FTP 最新的日期目錄 `releases/YYYY/MM/DD/`，不用 `latest/`。FTP 檔名不含 release date 與 Ensembl 版本，contract 寫死各 role 的完整檔名。
+- Release date 與 Ensembl 版本取自 REST API `/v2/metadata` 的 `data_release_date`、`ensembl_version`。snapshot ID 仍是 `r<data_release_date>`。
+- FTP 目錄日期寫入 candidate 的 `distribution_release_date`。只有目錄日期比 `data_release_date` 晚 0–7 天時才視為同一版（觀察到的差距是 2 天）。
 
 ## 3. 執行前提
 
@@ -85,7 +91,7 @@ python discover_gwas_release.py \
 - exit code 為 `0`。
 - `discovery-report.json` 的 `status` 為 `candidate_ready`。
 - 已產生 `release-config.json`。
-- 所有 required endpoints 的 `release_date` 相同。
+- report 的 `release.distribution_release_date` 比 `discovered_release_date` 晚 0–7 天。
 
 檢查狀態：
 
@@ -117,14 +123,15 @@ jq '{
 操作人員必須確認：
 
 - `snapshot_id` 與 `declared_data_date` 正確。
-- 六個來源屬於同一 release。
-- associations archive filename、內部 TSV member、format 與 Ensembl 版本正確。
+- 六個 `source_url` 都在同一個 FTP 日期目錄（report 的 `release.release_dir_url`），不是 `latest/`。
+- associations archive filename、內部 TSV member、format 正確。
+- Ensembl 版本正確：report 的 `release.ensembl_version`；若是 `-`，必須已依第 7.4 節審查。
 - Published 為 `load_to_curated`，unpublished 為 `raw_only`。
 - `expected_header` 與 `expected_column_count` 為已核准介面。
 - `output_root` 是預期的正式位置。
-- 若已由官方公告確認 distribution release date，可在 candidate 中補上；不確定時保留 `null`，不可猜測。
+- `distribution_release_date` 由 discovery 填入 FTP 目錄日期，不需手動修改。
 
-第一次沒有歷史資料，因此 discovery 只能確認「符合 contract」及「各 endpoint 彼此一致」，不能判斷相對上一版的筆數或內容變動。
+第一次沒有歷史資料，因此 discovery 只能確認「符合 contract」及「FTP 目錄與 metadata 屬於同一版」，不能判斷相對上一版的筆數或內容變動。
 
 ### 4.3 建立 raw snapshot
 
@@ -211,9 +218,9 @@ jq -r .status "$GWAS_RUN_DIR/discovery-report.json"
 | 狀態 | Exit code | 意義 | 操作 |
 | --- | ---: | --- | --- |
 | `candidate_ready` | 0 | 發現日期較新的 release，且符合 contract | 審查 candidate，通過後執行 snapshot |
-| `no_new_release` | 0 | release date 與 current 相同，metadata 未見變更 | 結束本次操作，不執行下載 |
-| `review_required` | 20 | pattern、format、Ensembl、日期一致性或同日期 metadata 發生異常 | 停止，不產生 snapshot；依第 7 節調查 |
-| operational/config error | 2 | 網路、HTTP、JSON 或設定錯誤 | 修復原因後重跑 discovery |
+| `no_new_release` | 0 | release date 與 current 相同且 metadata 未見變更；或 `/v2/metadata` 的新 release 還沒出現在 FTP（warning 會寫明） | 結束本次操作，不執行下載 |
+| `review_required` | 20 | FTP 目錄與 metadata 日期無法配對、Ensembl 改變或未標示，或同日期 metadata 發生異常 | 停止，不產生 snapshot；依第 7 節調查 |
+| operational/config error | 2 | 網路、HTTP、JSON 或設定錯誤；FTP 日期目錄缺少 contract 的檔名（HTTP 404）也在此 | 修復原因後重跑 discovery；缺檔代表上游改檔名，依第 7.1 節處理 |
 | interrupted | 130 | 人工中斷 | 確認執行狀態後再重跑 |
 
 不要只依 exit code `0` 判斷需要下載；必須讀取 `status`，因為 `candidate_ready` 與 `no_new_release` 都是 exit code `0`。
@@ -267,16 +274,16 @@ Published core 三份檔案必須一起存在，並檢查：
 
 ## 7. `review_required` 處理流程
 
-收到 `review_required` 時，不可直接放寬 regex、移除 header 驗證或覆寫既有 snapshot。先保存並閱讀：
+收到 `review_required` 時，不可直接修改 contract 檔名、移除 header 驗證或覆寫既有 snapshot。先保存並閱讀：
 
 ```bash
-jq '{status, discovered_release_date, reasons, warnings, endpoints}' \
+jq '{status, discovered_release_date, release, reasons, warnings, endpoints}' \
   "$GWAS_RUN_DIR/discovery-report.json"
 ```
 
 ### 7.1 新 release 的 filename、format、Ensembl 或 schema 改變
 
-1. 從 report 記錄官方回傳 filename、Content-Disposition、Content-Length 與有效 URL。
+1. 從 report 記錄 `release`（metadata 日期、Ensembl、FTP 目錄）、各檔 URL、Content-Length 與有效 URL；檔名改變時，列出 FTP 日期目錄裡的實際檔名。
 2. 在與正式 `output_root` 分離的 inspection directory 下載樣本或完整檔案。
 3. 比較 archive member、完整 header、欄位語意及 identifier 格式。
 4. 評估 parser、curated schema、cross-file validation 與下游應用是否需要修改。
@@ -297,7 +304,23 @@ Ensembl 版本變更可能改變 variant-to-gene mapping，不能只修改 `expe
 
 ### 7.3 發現日期早於 current manifest
 
-停止操作，檢查 endpoint 是否回退、current manifest 是否選錯、時區／日期解析是否異常。不得用舊 release 取代 current。
+停止操作，檢查 `/v2/metadata` 是否回退、current manifest 是否選錯、時區／日期解析是否異常。不得用舊 release 取代 current。
+
+### 7.4 Ensembl 版本未標示（`ensembl_version: "-"`）
+
+上游 `/v2/metadata` 的 `ensembl_version` 是 `-` 時，discovery 無法確認 Ensembl 版本，一律回 `review_required`（2026-11 起如此，見 #44、#46）。
+
+1. 依第 7.1 節步驟 1–4 審查這一版：在 inspection directory 下載 associations，確認 archive member、header，並比對 gene mapping 欄位（`MAPPED_GENE`、`SNP_GENE_IDS`）相對上一版有沒有大規模變動。
+2. 把結論記在 issue 上。
+3. 確認沒有 Ensembl 換版的跡象後，加上 `--accept-unlabeled-ensembl <discovered_release_date>` 重跑第 5.2 節。
+
+這個參數只放行指定日期的那一版：日期與 discovery 發現的 release 不同時回 `review_required`，下一版要重新審查。放行會寫進 report 的 `accepted_unlabeled_ensembl` 與 `warnings`。
+
+`/v2/metadata` 回報的 Ensembl 數字和 contract 的 `expected_ensembl` 不同時，依第 7.1 節處理，不能用這個參數放行。
+
+### 7.5 FTP 目錄與 metadata 日期無法配對
+
+最新 FTP 日期目錄比 `data_release_date` 晚超過 7 天時，無法確定兩者是同一版。檢查 [FTP releases](https://ftp.ebi.ac.uk/pub/databases/gwas/releases/) 與 `/v2/metadata`：通常是 metadata 已更新但 FTP 尚未上傳新目錄，或 metadata 停在舊日期。不要修改程式的配對範圍來放行；等下一次 discovery，持續無法配對時開 issue。
 
 ## 8. Raw snapshot 失敗與復原
 
@@ -337,7 +360,7 @@ Ensembl 版本變更可能改變 variant-to-gene mapping，不能只修改 `expe
 ST="$SNAP"   # 已發布的 snapshot 目錄（release-runbook 第 3 步）
 cd "$ST"
 A=$(find . -name 'gwas-catalog-download-associations-alt-full.tsv')
-S=$(find . -name 'gwas-catalog-v1.0.3.1-studies-r*.tsv')
+S=$(find . -name 'gwas-catalog-download-studies-v1.0.3.1.tsv')
 col(){ head -1 "$1" | tr '\t' '\n' | grep -nx "$2" | cut -d: -f1; }
 sa=$(col "$S" 'STUDY ACCESSION'); aa=$(col "$A" 'STUDY ACCESSION')
 awk -F'\t' -v s="$sa" -v a="$aa" 'FNR==1{next} NR==FNR{ok[$s]=1;next} !($a in ok){print $a}' "$S" "$A" \
@@ -350,7 +373,7 @@ awk -v n="$(awk 'END{print NR-1}' "$A")" '{r+=$1} END{printf "rows=%d studies=%d
 再把孤兒 study 分成兩類：出現在 `unpublished_studies` 的（`in_unpublished`），和 studies、unpublished_studies 都沒有的（`nowhere`）。兩類的 study 數、列數加總應等於上面的 `studies=`、`rows=`：
 
 ```bash
-U=$(find . -name 'gwas-catalog-v1.0.3.1-unpublished-studies-r*.tsv')
+U=$(find . -name 'gwas-catalog-unpublished-studies-v1.0.3.1.tsv')
 ua=$(col "$U" 'STUDY ACCESSION')
 awk -F'\t' -v u="$ua" 'NR==FNR{if(FNR>1)un[$u]=1;next} {split($0,f," "); if(f[2] in un){ir+=f[1];is++}else{nr+=f[1];ns++}} END{print "in_unpublished: studies="is+0, "rows="ir+0; print "nowhere: studies="ns+0, "rows="nr+0}' "$U" "$GWAS_RUN_DIR/missing-studies.txt"
 ```
