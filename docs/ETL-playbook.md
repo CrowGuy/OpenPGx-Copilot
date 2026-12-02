@@ -323,7 +323,7 @@ SQL
 
 ### 6.3 Promote 失敗
 
-promote 在單一 transaction 內執行，失敗時狀態、view 與 schema 都沒有改變。`is not a candidate Release` 表示 `--release` 打錯，或這個 Release 不是 `candidate`（例如已經 Promote 過）；用第 2 節確認。`gwas_r... does not exist` 表示這個 Candidate 的 schema 已經不在，照第 6.2 節捨棄後重新 load。
+promote 在單一 transaction 內執行，失敗時狀態、view 與 schema 都沒有改變。`is not a candidate Release` 表示 `--release` 打錯，或這個 Release 不是 `candidate`（例如已經 Promote 過）；用第 2 節確認。`gwas_r... does not exist` 表示這個 Candidate 的 schema 已經不在，照第 6.2 節捨棄後重新 load。`--approved-by '...' must be the real name of the reviewer` 表示 `APPROVER` 是空白或佔位字（含 `<`、`>`）；`export APPROVER='審查者的名字'`（填真正的名字）後重跑第 5 節。
 
 ### 6.4 Promote 之後才發現問題
 
