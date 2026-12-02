@@ -621,8 +621,15 @@ def load(args: argparse.Namespace) -> str:
 
 
 def promote(args: argparse.Namespace) -> str:
-    # approved_by is kept forever in meta.release, so reject blanks and placeholders such as <你的名字>.
-    if not args.approved_by.strip() or "<" in args.approved_by or ">" in args.approved_by:
+    # approved_by is kept forever in meta.release, so reject blanks, bracketed placeholders such as <你的名字>, and the
+    # unbracketed placeholders older docs told operators to copy.
+    approved_by = args.approved_by.strip()
+    if (
+        not approved_by
+        or "<" in approved_by
+        or ">" in approved_by
+        or approved_by in {"審查者的名字", "真正的名字", "你的名字"}
+    ):
         raise LoaderError(f"--approved-by {args.approved_by!r} must be the real name of the reviewer")
     schema = schema_for(args.release)
     with psycopg.connect(args.dsn) as conn:
@@ -630,7 +637,7 @@ def promote(args: argparse.Namespace) -> str:
         updated = conn.execute(
             "UPDATE meta.release SET status = 'active', approved_by = %s, approved_at = now() "
             "WHERE release_id = %s AND status = 'candidate'",
-            (args.approved_by, args.release),
+            (approved_by, args.release),
         ).rowcount
         if updated != 1:
             raise LoaderError(f"{args.release} is not a candidate Release")
@@ -655,7 +662,7 @@ def promote(args: argparse.Namespace) -> str:
         # on it. Drop its tables with RESTRICT first once a Release Pin can build objects on a Release schema.
         for dropped_schema in dropped:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(dropped_schema)))
-    log(f"Promoted {args.release} to Active Release by {args.approved_by}; dropped schemas: {dropped}")
+    log(f"Promoted {args.release} to Active Release by {approved_by}; dropped schemas: {dropped}")
     return schema
 
 

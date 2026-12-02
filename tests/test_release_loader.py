@@ -492,7 +492,7 @@ class ReleaseLoaderTest(unittest.TestCase):
 
     def test_promote_rejects_placeholder_and_blank_approver(self) -> None:
         self.assertEqual(self.load(), 0)
-        for approved_by in ("<你的名字>", "   "):
+        for approved_by in ("<你的名字>", "   ", "\t", "審查者的名字", "真正的名字", "你的名字"):
             with self.subTest(approved_by=approved_by):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
@@ -501,6 +501,11 @@ class ReleaseLoaderTest(unittest.TestCase):
                 self.assertEqual(
                     self.query(ETL_DSN, "SELECT status, approved_by FROM meta.release"), [("candidate", None)]
                 )
+
+    def test_promote_records_approver_without_surrounding_spaces(self) -> None:
+        self.assertEqual(self.load(), 0)
+        self.assertEqual(self.promote(approved_by=" tester "), 0)
+        self.assertEqual(self.query(ETL_DSN, "SELECT approved_by FROM meta.release"), [("tester",)])
 
     def rebuild(self, release: str = RELEASE, snapshot: Path = SNAPSHOT, contract: Path = CONTRACT) -> int:
         return self.loader.main(
