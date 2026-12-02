@@ -45,6 +45,10 @@ CHUNK_SIZE = 1024 * 1024
 MAX_MALFORMED_EXAMPLES = 20
 SAFE_SNAPSHOT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# #56: studies added this close to the latest DATE ADDED TO CATALOG count as new. Before upstream trait_mappings
+# froze on 2025-08-13, at most 2.2% of a month's new studies had an unmapped DISEASE/TRAIT; after, 50-99%.
+RECENT_STUDY_WINDOW = dt.timedelta(days=90)
+UNMAPPED_TRAIT_WARNING_RATIO = 0.10
 RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 CAPTURED_HTTP_HEADERS = (
     "Content-Length",
@@ -828,6 +832,43 @@ def latest_date_added(path: Path, profile: FileProfile) -> tuple[dt.date | None,
     return latest, invalid_dates
 
 
+def recent_unmapped_traits(
+    study_path: Path,
+    study_profile: FileProfile,
+    mapping_path: Path,
+    mapping_profile: FileProfile,
+    since: dt.date,
+) -> tuple[int, list[str]]:
+    """Count studies added on or after `since`; return that count and those whose DISEASE/TRAIT is unmapped."""
+    columns = {}
+    for path, name in (
+        (study_path, "DATE ADDED TO CATALOG"),
+        (study_path, "DISEASE/TRAIT"),
+        (study_path, "STUDY ACCESSION"),
+        (mapping_path, "Disease trait"),
+    ):
+        try:
+            columns[name] = read_header(path).index(name)
+        except ValueError as exc:
+            raise PipelineError(f"{path.name}: missing {name} column") from exc
+
+    mapped = {
+        row[columns["Disease trait"]].strip()
+        for _, row in iter_tsv_rows(mapping_path, mapping_profile.column_count)
+    }
+    recent = 0
+    unmapped: list[str] = []
+    for _, row in iter_tsv_rows(study_path, study_profile.column_count):
+        # Invalid dates are already reported by latest_date_added.
+        raw_date = row[columns["DATE ADDED TO CATALOG"]].strip()
+        if not ISO_DATE.fullmatch(raw_date) or raw_date < since.isoformat():
+            continue
+        recent += 1
+        if row[columns["DISEASE/TRAIT"]].strip() not in mapped:
+            unmapped.append(row[columns["STUDY ACCESSION"]].strip())
+    return recent, unmapped
+
+
 def validate_cross_file(
     config: PipelineConfig,
     staging: Path,
@@ -889,6 +930,25 @@ def validate_cross_file(
         associations_latest_date, invalid_association_dates = latest_date_added(
             association_path, profiles["published_associations"]
         )
+        if "trait_mappings" in specs_by_role and studies_latest_date:
+            recent_studies, unmapped_trait_studies = recent_unmapped_traits(
+                study_path,
+                profiles["published_studies"],
+                staging / specs_by_role["trait_mappings"].filename,
+                profiles["trait_mappings"],
+                studies_latest_date - RECENT_STUDY_WINDOW,
+            )
+            metrics["recent_studies"] = recent_studies
+            metrics["recent_studies_with_unmapped_trait"] = len(unmapped_trait_studies)
+            # A warning, not an error: upstream has been frozen since 2025-08-13, so an error would block every
+            # release. The playbook (§8.2) says what to do.
+            if len(unmapped_trait_studies) > recent_studies * UNMAPPED_TRAIT_WARNING_RATIO:
+                warnings.append(
+                    f"trait_mappings appears frozen: {len(unmapped_trait_studies)} of {recent_studies} studies "
+                    f"added since {studies_latest_date - RECENT_STUDY_WINDOW} have a DISEASE/TRAIT absent from "
+                    f"trait_mappings ({len(unmapped_trait_studies) / recent_studies:.0%}); "
+                    f"examples={sorted(unmapped_trait_studies)[:20]}"
+                )
     except PipelineError as exc:
         errors.append(str(exc))
         return {"status": "failed", "errors": errors, "warnings": warnings, "metrics": metrics}

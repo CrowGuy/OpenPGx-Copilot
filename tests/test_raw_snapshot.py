@@ -32,8 +32,11 @@ def source(role: str) -> snapshot.SourceSpec:
     )
 
 
-def validate(studies: list[str], associations: list[str]) -> dict:
-    """Each row is 'DATE ADDED TO CATALOG<TAB>STUDY ACCESSION'; every study gets one ancestry row."""
+def validate(studies: list[str], associations: list[str], trait_mappings: list[str] | None = None) -> dict:
+    """Each row is 'DATE ADDED TO CATALOG<TAB>STUDY ACCESSION'; every study gets one ancestry row.
+
+    With trait_mappings (one 'Disease trait' per row), study rows add a third DISEASE/TRAIT column.
+    """
     files = {
         "published_studies": studies,
         "published_associations": associations,
@@ -44,6 +47,10 @@ def validate(studies: list[str], associations: list[str]) -> dict:
         "published_associations": "DATE ADDED TO CATALOG\tSTUDY ACCESSION",
         "published_ancestries": "STUDY ACCESSION",
     }
+    if trait_mappings is not None:
+        files["trait_mappings"] = trait_mappings
+        headers["trait_mappings"] = "Disease trait"
+        headers["published_studies"] += "\tDISEASE/TRAIT"
     config = snapshot.PipelineConfig(
         snapshot_id="test",
         dataset="gwas_catalog",
@@ -120,6 +127,47 @@ class StaleStudiesTest(unittest.TestCase):
             ],
         )
         self.assertIsNone(report["metrics"]["published_associations_latest_date_added"])
+
+
+class FrozenTraitMappingsTest(unittest.TestCase):
+    """#56: upstream trait_mappings stopped updating on 2025-08-13, so new studies' traits go unmapped."""
+
+    def check(self, studies: list[str]) -> dict:
+        return validate(
+            studies=studies,
+            associations=[row.rsplit("\t", 1)[0] for row in studies],
+            trait_mappings=["asthma", "height"],
+        )
+
+    def test_frozen_mappings_warn(self) -> None:
+        # Only studies added within 90 days of the latest date count: GCST1 is older and its trait is unmapped too.
+        report = self.check(
+            [
+                "2026-01-01\tGCST1\tobsolete trait",
+                "2026-08-20\tGCST2\tasthma",
+                "2026-09-01\tGCST3\tnew trait a",
+                "2026-09-10\tGCST4\tnew trait b",
+            ]
+        )
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(
+            report["warnings"],
+            [
+                "trait_mappings appears frozen: 2 of 3 studies added since 2026-06-12 have a DISEASE/TRAIT "
+                "absent from trait_mappings (67%); examples=['GCST3', 'GCST4']",
+            ],
+        )
+        self.assertEqual(report["metrics"]["recent_studies"], 3)
+        self.assertEqual(report["metrics"]["recent_studies_with_unmapped_trait"], 2)
+
+    def test_updated_mappings_add_nothing(self) -> None:
+        # 1 of 11 is under the 10% threshold for a few genuinely new traits; surrounding whitespace still matches.
+        report = self.check(
+            [f"2026-09-{day:02d}\tGCST{day}\t asthma " for day in range(1, 11)] + ["2026-09-11\tGCST11\tnew trait"]
+        )
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(report["metrics"]["recent_studies_with_unmapped_trait"], 1)
 
 
 if __name__ == "__main__":
