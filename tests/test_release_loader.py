@@ -351,8 +351,8 @@ class ReleaseLoaderTest(unittest.TestCase):
         path.write_text(json.dumps(contract), encoding="utf-8")
         return path
 
-    def promote(self, release: str = RELEASE) -> int:
-        return self.loader.main(["promote", "--release", release, "--approved-by", "tester", "--dsn", ETL_DSN])
+    def promote(self, release: str = RELEASE, approved_by: str = "tester") -> int:
+        return self.loader.main(["promote", "--release", release, "--approved-by", approved_by, "--dsn", ETL_DSN])
 
     def query(self, dsn: str, query: str, params: tuple = ()) -> list[tuple]:
         with psycopg.connect(dsn) as conn:
@@ -489,6 +489,18 @@ class ReleaseLoaderTest(unittest.TestCase):
         self.assertIn("gwas_r2000_01_02 does not exist", stderr.getvalue())
         self.assertEqual(self.query(ETL_DSN, "SELECT * FROM meta.release ORDER BY release_id"), before)
         self.assertEqual(self.query(ANALYST_DSN, "SELECT count(*) FROM gwas.study"), [(27,)])
+
+    def test_promote_rejects_placeholder_and_blank_approver(self) -> None:
+        self.assertEqual(self.load(), 0)
+        for approved_by in ("<你的名字>", "   "):
+            with self.subTest(approved_by=approved_by):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertEqual(self.promote(approved_by=approved_by), 2)
+                self.assertIn("real name of the reviewer", stderr.getvalue())
+                self.assertEqual(
+                    self.query(ETL_DSN, "SELECT status, approved_by FROM meta.release"), [("candidate", None)]
+                )
 
     def rebuild(self, release: str = RELEASE, snapshot: Path = SNAPSHOT, contract: Path = CONTRACT) -> int:
         return self.loader.main(

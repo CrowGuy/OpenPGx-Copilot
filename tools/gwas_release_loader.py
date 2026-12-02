@@ -621,6 +621,9 @@ def load(args: argparse.Namespace) -> str:
 
 
 def promote(args: argparse.Namespace) -> str:
+    # approved_by is kept forever in meta.release, so reject blanks and placeholders such as <你的名字>.
+    if not args.approved_by.strip() or "<" in args.approved_by or ">" in args.approved_by:
+        raise LoaderError(f"--approved-by {args.approved_by!r} must be the real name of the reviewer")
     schema = schema_for(args.release)
     with psycopg.connect(args.dsn) as conn:
         conn.execute("UPDATE meta.release SET status = 'retired' WHERE status = 'active'")
