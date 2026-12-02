@@ -269,6 +269,7 @@ Published core 三份檔案必須一起存在，並檢查：
 - Published study 沒有 ancestry row。
 - associations、ancestries 引用 studies 中不存在的 accession（孤兒 study）。
 - associations 最新的 `DATE ADDED TO CATALOG` 比 studies 新（studies 檔過期）。
+- 有設定 `trait_mappings` 時：studies 最新 `DATE ADDED TO CATALOG` 前 90 天內加入的 study，超過 10% 的 `DISEASE/TRAIT` 不在 trait_mappings（trait_mappings 停止更新）。數字寫在 `metrics` 的 `recent_studies` 與 `recent_studies_with_unmapped_trait`。見第 8.2 節。
 
 孤兒列交給 load 處理（ADR-0007、#43）：associations 中比 studies 檔新的列成為 Orphan Row，受 `orphan_threshold` 限制；其他孤兒列（包括 ancestries 的）成為 Rejected Row，受 Rejection Threshold 限制。見第 8.1 節。
 
@@ -392,6 +393,18 @@ awk -F'\t' -v u="$ua" 'NR==FNR{if(FNR>1)un[$u]=1;next} {split($0,f," "); if(f[2]
 1. 把 `validation-report.json`（在 snapshot 目錄）複製到 `$GWAS_RUN_DIR`，連同 load 的 log 與 `missing-studies.txt` 一起保留。
 2. snapshot 保留：下一次 Discovery 從它比較，不會再下載同一版（第 5.1 節）。
 3. 開 issue 記錄跳過的 release、受影響列數與判斷（例如 #31）。
+
+### 8.2 trait_mappings 停止更新
+
+例如 warning `trait_mappings appears frozen: 20234 of 22499 studies added since 2026-05-19 have a DISEASE/TRAIT absent from trait_mappings (90%)`。上游的 trait_mappings 從 2025-08-13 起沒有更新（每一版 sha256 相同，見 #53、#56），之後新加入 study 的 reported trait 大多不在裡面。上游正常時這個比例每月不超過約 2%，所以門檻是 10%。
+
+這是 warning，照常載入、Promote：study 本身與它的 `MAPPED_TRAIT_URI` 都完整，缺的只有 `trait_mapping` 表裡的對照列。
+
+要做的事：
+
+1. 把 warning 的數字貼到換版 issue。
+2. 告訴用 trait 查詢的人：經過 `trait_mapping` 的查詢（用 `Disease trait` 字串或 parent term 找 study）查不到這些 study，也不會有錯誤。改用 `study_trait`、`association_trait` 的 `efo_uri` 查，不要 join `trait_mapping`。
+3. 不要調高門檻或關掉檢查。上游修好後 warning 會自己消失。
 
 ## 9. Staging 與 lock 清理
 
