@@ -22,7 +22,7 @@ python tools/gwas_release_loader.py load \
   --snapshot-dir raw/gwas_catalog/r2026-08-22 \
   --curation-contract raw/gwas_catalog/contracts/gwas_curation_contract.json \
   --dataset-contract raw/gwas_catalog/contracts/gwas_dataset_contract.json
-python tools/gwas_release_loader.py promote --release r2026-08-22 --approved-by "${APPROVER:?先 export APPROVER='審查者的名字'}"
+python tools/gwas_release_loader.py promote --release r2026-08-22 --approved-by "${APPROVER:?先 export APPROVER=\"<審查者的名字>\"}"
 ```
 
 同一個 Release 不能再 load 一次。Promote 只接受 `candidate`，並在同一個 transaction 內刪除最近 Promote 過的 3 個 Release（`active` 與 `retired`）以外的 `retired` schema；`candidate` 不佔名額也不會被刪；`meta.release` 的紀錄保留。

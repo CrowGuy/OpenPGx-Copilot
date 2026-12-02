@@ -502,6 +502,11 @@ class ReleaseLoaderTest(unittest.TestCase):
                     self.query(ETL_DSN, "SELECT status, approved_by FROM meta.release"), [("candidate", None)]
                 )
 
+    def test_promote_records_approver_without_surrounding_spaces(self) -> None:
+        self.assertEqual(self.load(), 0)
+        self.assertEqual(self.promote(approved_by=" tester "), 0)
+        self.assertEqual(self.query(ETL_DSN, "SELECT approved_by FROM meta.release"), [("tester",)])
+
     def rebuild(self, release: str = RELEASE, snapshot: Path = SNAPSHOT, contract: Path = CONTRACT) -> int:
         return self.loader.main(
             [
