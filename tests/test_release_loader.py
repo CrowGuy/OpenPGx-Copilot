@@ -492,7 +492,7 @@ class ReleaseLoaderTest(unittest.TestCase):
 
     def test_promote_rejects_placeholder_and_blank_approver(self) -> None:
         self.assertEqual(self.load(), 0)
-        for approved_by in ("<你的名字>", "   "):
+        for approved_by in ("<你的名字>", "   ", "\t", "審查者的名字", "真正的名字", "你的名字"):
             with self.subTest(approved_by=approved_by):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):

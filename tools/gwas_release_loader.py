@@ -621,9 +621,15 @@ def load(args: argparse.Namespace) -> str:
 
 
 def promote(args: argparse.Namespace) -> str:
-    # approved_by is kept forever in meta.release, so reject blanks and placeholders such as <你的名字>.
+    # approved_by is kept forever in meta.release, so reject blanks, bracketed placeholders such as <你的名字>, and the
+    # unbracketed placeholders older docs told operators to copy.
     approved_by = args.approved_by.strip()
-    if not approved_by or "<" in approved_by or ">" in approved_by:
+    if (
+        not approved_by
+        or "<" in approved_by
+        or ">" in approved_by
+        or approved_by in {"審查者的名字", "真正的名字", "你的名字"}
+    ):
         raise LoaderError(f"--approved-by {args.approved_by!r} must be the real name of the reviewer")
     schema = schema_for(args.release)
     with psycopg.connect(args.dsn) as conn:

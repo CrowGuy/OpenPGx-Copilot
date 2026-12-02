@@ -238,7 +238,7 @@ psql -v ON_ERROR_STOP=1 -c "SELECT a.association_id, a.study_accession, a.diseas
 
 ## 5. Promote
 
-`--approved-by` 是審查者的名字，會永久記在 `meta.release`。先 `export APPROVER='<審查者的名字>'`（整個 `<審查者的名字>` 換成真正的名字）；沒有設定時 promote 不會執行，`exit=1`：
+`--approved-by` 是審查者的名字，會永久記在 `meta.release`。先 `export APPROVER="<審查者的名字>"`（整個 `<審查者的名字>` 換成真正的名字）；沒有設定時 promote 不會執行，`exit=1`：
 
 ```bash
 "$PY" tools/gwas_release_loader.py promote --release "$REL" --approved-by "${APPROVER:?先 export APPROVER=\"<審查者的名字>\"}"
@@ -323,7 +323,7 @@ SQL
 
 ### 6.3 Promote 失敗
 
-promote 在單一 transaction 內執行，失敗時狀態、view 與 schema 都沒有改變。`is not a candidate Release` 表示 `--release` 打錯，或這個 Release 不是 `candidate`（例如已經 Promote 過）；用第 2 節確認。`gwas_r... does not exist` 表示這個 Candidate 的 schema 已經不在，照第 6.2 節捨棄後重新 load。`--approved-by '...' must be the real name of the reviewer` 表示 `APPROVER` 只有空格，或含 `<`、`>`（例如照抄了 `<審查者的名字>`）；`export APPROVER='真正的名字'` 後重跑第 5 節。
+promote 在單一 transaction 內執行，失敗時狀態、view 與 schema 都沒有改變。`is not a candidate Release` 表示 `--release` 打錯，或這個 Release 不是 `candidate`（例如已經 Promote 過）；用第 2 節確認。`gwas_r... does not exist` 表示這個 Candidate 的 schema 已經不在，照第 6.2 節捨棄後重新 load。`--approved-by '...' must be the real name of the reviewer` 表示 `APPROVER` 只有空白字元、含 `<`、`>`，或是照抄的佔位字（例如 `<審查者的名字>`、`審查者的名字`）；`export APPROVER="<審查者的名字>"`（整個 `<審查者的名字>` 換成真正的名字）後重跑第 5 節。
 
 ### 6.4 Promote 之後才發現問題
 
